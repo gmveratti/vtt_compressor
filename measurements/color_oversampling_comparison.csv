@@ -1,0 +1,4 @@
+os_factor,reported_latency_samples,measured_impulse_delay,alias_3f_db,alias_5f_db,cpu_10s_ms
+1,0,0,-26.75,-40.46,52.47
+2,14,14,-73.91,-109.95,180.05
+4,22,22,-73.46,-105.17,388.24

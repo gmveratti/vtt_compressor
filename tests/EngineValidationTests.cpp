@@ -233,6 +233,93 @@ int runCleanWrapperTests(const std::filesystem::path& outputDir)
                   + "), maxSampleJump=" + std::to_string(maxJump));
     }
 
+    // Re-entering a dormant mode must not restore GR from an earlier phrase.
+    {
+        double worst = 0;
+        bool compressed = true;
+        for (auto mode : {dsp::CompressorMode::Clean, dsp::CompressorMode::FET, dsp::CompressorMode::Opto})
+        {
+            dsp::VttCompEngine e;
+            e.prepare(48000, 480, 1);
+            dsp::EngineParams p;
+            p.mode = mode;
+            p.releaseMs = p.fetReleaseMs = 100;
+            auto feed = [&](int blocks, float sample) {
+                float x[480];
+                float* ptr[]{x};
+                for (int i = 0; i < blocks; ++i)
+                {
+                    std::fill_n(x, 480, sample);
+                    e.process(ptr, 1, nullptr, 0, false, 480, p);
+                }
+                return e.getCurrentGrDb();
+            };
+            compressed &= feed(100, .9f) > 6;
+            p.mode = mode == dsp::CompressorMode::Clean ? dsp::CompressorMode::FET : dsp::CompressorMode::Clean;
+            feed(1000, 0.f);
+            p.mode = mode;
+            worst = std::max(worst, feed(1, .01f));
+        }
+        check("Dormant modes after 10 s silence", compressed && worst < .001, "max GR dB=" + std::to_string(worst));
+    }
+
+    {
+        dsp::VttCompEngine e;
+        e.prepare(48000, 256, 1);
+        dsp::EngineParams p;
+        p.ratio = 1;
+        auto feed = [&](int blocks, bool signal) {
+            float peak = 0;
+            for (int b = 0; b < blocks; ++b)
+            {
+                float x[256]{};
+                float* ptr[]{x};
+                if (signal)
+                    for (int i = 0; i < 256; ++i)
+                        x[i] = .6f * std::sin(.08f * (b * 256 + i));
+                e.process(ptr, 1, nullptr, 0, false, 256, p);
+                for (float value : x) peak = std::max(peak, std::abs(value));
+            }
+            return peak;
+        };
+        p.colorOn = true;
+        feed(20, true);
+        p.colorOn = false;
+        feed(40, true);
+        feed(200, false);
+        p.colorOn = true;
+        const float peak = feed(4, false);
+        check("Color re-enable during silence", peak < 1.e-7f, "peak=" + std::to_string(peak));
+    }
+
+    {
+        bool aligned = true;
+        for (bool external : {false, true})
+        {
+            dsp::VttCompEngine e;
+            e.prepare(48000, 8, 2);
+            dsp::EngineParams p;
+            p.scListen = true;
+            p.scSource = external ? dsp::SidechainSource::External : dsp::SidechainSource::Internal;
+            float l[64]{}, r[64]{}, side[64]{};
+            l[0] = .25f;
+            r[0] = -.25f;
+            side[0] = .5f;
+            for (int n = 0; n < 64; n += 8)
+            {
+                float* audio[]{l+n, r+n};
+                const float* key[]{side+n};
+                e.process(audio, 2, key, 1, external, 8, p);
+            }
+            for (int n = 0; n < 64; ++n)
+            {
+                const bool impulse = n == e.getLatencySamples();
+                aligned &= l[n] == (impulse ? (external ? .5f : .25f) : 0.f);
+                aligned &= r[n] == (impulse ? (external ? .5f : -.25f) : 0.f);
+            }
+        }
+        check("Audition internal and external impulse alignment", aligned, "8-sample blocks");
+    }
     return failures;
 }
 

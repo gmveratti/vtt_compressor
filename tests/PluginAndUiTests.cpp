@@ -1,6 +1,7 @@
 #include "plugin/PluginEditor.h"
 #include "plugin/PluginProcessor.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -141,23 +142,55 @@ int main(int argc, char** argv)
         proc.prepareToPlay(48000.0, 256);
         proc.setCurrentProgram(1); // Vocal Gentle
 
-        // Measure CPU with UI closed (10 seconds of stereo 48 kHz audio = 1875 blocks of 256)
-        constexpr int kBenchBlocks = 1875;
-        juce::AudioBuffer<float> buf(2, 256);
-        juce::MidiBuffer midi;
-        for (int n = 0; n < 256; ++n)
+        // Identical, precomputed stereo input. Never process a previous output as input.
+        constexpr int blockSize = 256, sampleCount = 480000;
+        juce::AudioBuffer<float> source(2, sampleCount), reference(2, sampleCount);
+        for (int n = 0; n < sampleCount; ++n)
         {
-            const float s = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * n / 48000.0f);
-            buf.setSample(0, n, s);
-            buf.setSample(1, n, s);
+            const auto phase = 2.0 * 3.14159265358979323846 * n / 48000.0;
+            source.setSample(0, n, static_cast<float>(0.5 * std::sin(440 * phase)));
+            source.setSample(1, n, static_cast<float>(0.4 * std::sin(330 * phase)));
         }
 
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int b = 0; b < kBenchBlocks; ++b)
-            proc.processBlock(buf, midi);
-        const auto t1 = std::chrono::steady_clock::now();
-        const double closedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const double closedRealtimePct = (closedMs / 10000.0) * 100.0;
+        struct Result { double dspMs = 0, paintMs = 0; int frames = 0; bool identical = true; };
+        auto measure = [&](vtt::plugin::VttCompAudioProcessor& processor,
+                           vtt::plugin::VttCompAudioProcessorEditor* view) {
+            using Clock = std::chrono::steady_clock;
+            Result result;
+            processor.setCurrentProgram(1);
+            processor.prepareToPlay(48000.0, blockSize);
+            juce::AudioBuffer<float> block(2, blockSize);
+            juce::MidiBuffer midi;
+            // Prime both runs equally. Warm-up does not enter the timings.
+            feedDemoSignal(processor, 48000, 64, blockSize);
+            for (int offset = 0; offset < sampleCount; offset += blockSize)
+            {
+                for (int ch = 0; ch < 2; ++ch)
+                    block.copyFrom(ch, 0, source, ch, offset, blockSize);
+                const auto start = Clock::now();
+                processor.processBlock(block, midi);
+                result.dspMs += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    if (!view)
+                        reference.copyFrom(ch, offset, block, ch, 0, blockSize);
+                    else
+                        result.identical &= std::equal(block.getReadPointer(ch), block.getReadPointer(ch) + blockSize,
+                                                       reference.getReadPointer(ch, offset));
+                }
+                // One full offscreen render per 1600 samples (30 fps at 48 kHz).
+                if (view && offset + blockSize >= (result.frames + 1) * 1600)
+                {
+                    const auto draw = Clock::now();
+                    view->pumpTelemetryNow();
+                    const auto snapshot = view->createComponentSnapshot(view->getLocalBounds());
+                    result.paintMs += std::chrono::duration<double, std::milli>(Clock::now() - draw).count();
+                    if (snapshot.isValid()) ++result.frames;
+                }
+            }
+            return result;
+        };
+        const auto closed = measure(proc, nullptr);
 
         // Open Editor, feed signal, capture screenshots at 1080x620 and 860x520
         std::unique_ptr<vtt::plugin::VttCompAudioProcessorEditor> editor(
@@ -200,31 +233,22 @@ int main(int argc, char** argv)
                 cp->setValueNotifyingHost(0.0f);
             editor->pumpTelemetryNow();
 
-            // CPU with UI open (audio thread + periodic snapshot repaint)
-            const auto t2 = std::chrono::steady_clock::now();
-            for (int b = 0; b < kBenchBlocks; ++b)
-            {
-                proc.processBlock(buf, midi);
-                if (b % 30 == 0)
-                {
-                    vtt::plugin::TelemetryFrame f{};
-                    while (proc.getTelemetryFifo().pop(f))
-                        editor->getHistoryGraph().pushFrame(f);
-                }
-            }
-            const auto t3 = std::chrono::steady_clock::now();
-            const double openMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
-            const double openRealtimePct = (openMs / 10000.0) * 100.0;
-
+            editor->setSize(1080, 620);
+            const auto open = measure(proc, editor.get());
             std::filesystem::create_directories(outputDir);
-            std::ofstream cpuCsv(outputDir / "cpu_benchmark_clean.csv");
-            cpuCsv << "scenario,audio_seconds,wall_ms,cpu_realtime_pct\n";
-            cpuCsv << "clean_ui_closed,10.0," << std::fixed << std::setprecision(3) << closedMs << "," << closedRealtimePct << "\n";
-            cpuCsv << "clean_ui_open,10.0," << openMs << "," << openRealtimePct << "\n";
-
-            check("Plugin CPU Benchmark (10s stereo @ 48kHz)",
-                  closedRealtimePct < 15.0 && openRealtimePct < 20.0,
-                  "closed=" + std::to_string(closedRealtimePct) + "%, open=" + std::to_string(openRealtimePct) + "%");
+            std::ofstream csv(outputDir / "cpu_benchmark_clean.csv");
+            csv << "scenario,audio_seconds,dsp_ms,dsp_realtime_pct,offscreen_ms,frames\n";
+            auto row = [&](const char* name, const Result& result) {
+                csv << name << ",10.0," << std::fixed << std::setprecision(3) << result.dspMs << ","
+                    << result.dspMs / 100.0 << "," << result.paintMs << "," << result.frames << "\n";
+            };
+            row("clean_ui_closed", closed);
+            row("clean_ui_offscreen", open);
+            check("Identical audio with 300 offscreen frames", open.identical && open.frames == 300,
+                  "frames=" + std::to_string(open.frames));
+            check("Plugin DSP benchmark (10s stereo @ 48kHz)",
+                  csv.good() && closed.dspMs < 1500 && open.dspMs < 2000,
+                  "closed_ms=" + std::to_string(closed.dspMs) + ", open_ms=" + std::to_string(open.dspMs));
         }
     }
 

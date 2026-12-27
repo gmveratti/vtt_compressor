@@ -27,6 +27,7 @@ void VttCompEngine::prepare(double sampleRate, int maxBlockSize, int numChannels
     smMakeupGain_.prepare(sampleRate_, 5.0);
     smMix_.prepare(sampleRate_, 5.0);
     smBypass_.prepare(sampleRate_, 5.0);
+    smListen_.prepare(sampleRate_, 5.0);
     smColorMix_.prepare(sampleRate_, 5.0);
     smThreshold_.prepare(sampleRate_, 5.0);
     smRatio_.prepare(sampleRate_, 5.0);
@@ -53,6 +54,8 @@ void VttCompEngine::reset() noexcept
     scLpf_.reset();
 
     rawDelay_.reset(latencySamples_);
+    auditionDelay_.reset(latencySamples_);
+    colorRunning_ = false;
     dryDelay_.reset(latencySamples_);
     wetColorBypassDelay_.reset(latencySamples_);
 
@@ -93,13 +96,28 @@ void VttCompEngine::process(float* const* mainAudio,
 
     updateDetectorFilters(params);
 
-    if (params.mode != activeMode_)
+    // Start a new fade from the audible blend, even if automation interrupted
+    // the previous fade. Reset only a dormant core, never a still-audible one.
+    const auto nextMode = static_cast<size_t>(params.mode) < modeCount
+        ? params.mode : CompressorMode::Clean;
+    const auto nextIndex = static_cast<size_t>(nextMode);
+    if (smoothersInitialized_ && nextMode != activeMode_)
     {
-        previousMode_ = activeMode_;
-        activeMode_   = params.mode;
-        modeXfade_    = 1.0;
+        if (weights_[nextIndex] == 0.0)
+        {
+            switch (nextMode)
+            {
+                case CompressorMode::Clean: cleanCore_.reset(); break;
+                case CompressorMode::FET:   fetCore_.reset(); break;
+                case CompressorMode::Opto:  optoCore_.reset(); break;
+            }
+        }
+        fadeStart_ = weights_;
+        activeMode_ = nextMode;
+        modeXfade_ = 1.0;
     }
 
+    const double targetListen = params.scListen ? 1.0 : 0.0;
     const double targetInGain     = dbToLinear(static_cast<double>(params.inputTrimDb));
     const double targetOutGain    = dbToLinear(static_cast<double>(params.outputTrimDb));
     const double targetMakeup     = dbToLinear(static_cast<double>(params.makeupDb));
@@ -116,6 +134,7 @@ void VttCompEngine::process(float* const* mainAudio,
         smMakeupGain_.reset(targetMakeup);
         smMix_.reset(targetMix);
         smBypass_.reset(targetBypass);
+        smListen_.reset(targetListen);
         smColorMix_.reset(targetColorMix);
         smThreshold_.reset(static_cast<double>(params.thresholdDb));
         smRatio_.reset(static_cast<double>(params.ratio));
@@ -124,8 +143,9 @@ void VttCompEngine::process(float* const* mainAudio,
         smRelease_.reset(static_cast<double>(params.releaseMs));
         smFetInputGain_.reset(targetFetInGain);
         smFetOutputGain_.reset(targetFetOutGain);
-        activeMode_           = params.mode;
-        previousMode_         = params.mode;
+        activeMode_ = nextMode;
+        weights_.fill(0.0);
+        weights_[nextIndex] = 1.0;
         modeXfade_            = 0.0;
         smoothersInitialized_ = true;
     }
@@ -136,6 +156,7 @@ void VttCompEngine::process(float* const* mainAudio,
         smMakeupGain_.setTarget(targetMakeup);
         smMix_.setTarget(targetMix);
         smBypass_.setTarget(targetBypass);
+        smListen_.setTarget(targetListen);
         smColorMix_.setTarget(targetColorMix);
         smThreshold_.setTarget(static_cast<double>(params.thresholdDb));
         smRatio_.setTarget(static_cast<double>(params.ratio));
@@ -266,17 +287,22 @@ void VttCompEngine::process(float* const* mainAudio,
         };
 
         double wetL = 0.0, wetR = 0.0;
-        double activeGr = evalMode(activeMode_, wetL, wetR);
-
+        double activeGr = 0.0;
         if (modeXfade_ > 0.0)
         {
-            double prevWetL = 0.0, prevWetR = 0.0;
-            const double prevGr = evalMode(previousMode_, prevWetL, prevWetR);
-            wetL     = wetL * (1.0 - modeXfade_) + prevWetL * modeXfade_;
-            wetR     = wetR * (1.0 - modeXfade_) + prevWetR * modeXfade_;
-            activeGr = activeGr * (1.0 - modeXfade_) + prevGr * modeXfade_;
             modeXfade_ = std::max(0.0, modeXfade_ - modeXfadeStep_);
+            for (size_t i = 0; i < modeCount; ++i)
+            {
+                weights_[i] = fadeStart_[i] * modeXfade_ + (i == nextIndex ? 1.0 - modeXfade_ : 0.0);
+                if (weights_[i] == 0.0) continue;
+                double left = 0.0, right = 0.0;
+                activeGr += weights_[i] * evalMode(static_cast<CompressorMode>(i), left, right);
+                wetL += weights_[i] * left;
+                wetR += weights_[i] * right;
+            }
         }
+        else
+            activeGr = evalMode(activeMode_, wetL, wetR);
 
         lastGrDb_ = activeGr;
         maxGr     = std::max(maxGr, activeGr);
@@ -289,34 +315,30 @@ void VttCompEngine::process(float* const* mainAudio,
         double wetFinalR = wetCleanDelR;
         if (colorMix > 1e-6)
         {
+            colorRunning_ = true;
             double colL = wetL;
             double colR = wetR;
             colorStage_.processSample(colL, colR, colorP);
             wetFinalL = wetCleanDelL * (1.0 - colorMix) + colL * colorMix;
             wetFinalR = wetCleanDelR * (1.0 - colorMix) + colR * colorMix;
         }
-        else
+        else if (colorRunning_)
         {
-            // Keep color filters running on zero/bypass only if needed, or bypass-only (0 CPU when off!)
-            // Since wetColorBypassDelay_ is always aligned to latencySamples_, turning color ON
-            // crossfades smoothly over 5 ms with zero latency shift.
+            // Discard FIR/DC history once the crossfade has reached -120 dB.
+            colorStage_.reset();
+            colorRunning_ = false;
         }
 
-        double outL = 0.0, outR = 0.0;
-        if (params.scListen && !params.bypass)
-        {
-            outL = detL;
-            outR = detR;
-        }
-        else
-        {
-            const double parL  = dryDelL * (1.0 - mix) + wetFinalL * mix;
-            const double parR  = dryDelR * (1.0 - mix) + wetFinalR * mix;
-            const double procL = parL * outGain;
-            const double procR = parR * outGain;
-            outL = procL * (1.0 - byp) + rawDelL * byp;
-            outR = procR * (1.0 - byp) + rawDelR * byp;
-        }
+        // Keep monitor history primed even when Listen is off.
+        double listenL = 0.0, listenR = 0.0;
+        auditionDelay_.process(detL, detR, listenL, listenR);
+        const double listen = smListen_.next();
+        const double parL = dryDelL * (1.0 - mix) + wetFinalL * mix;
+        const double parR = dryDelR * (1.0 - mix) + wetFinalR * mix;
+        const double procL = parL * outGain * (1.0 - listen) + listenL * listen;
+        const double procR = parR * outGain * (1.0 - listen) + listenR * listen;
+        double outL = procL * (1.0 - byp) + rawDelL * byp;
+        double outR = procR * (1.0 - byp) + rawDelR * byp;
 
         if (!std::isfinite(outL) || std::abs(outL) < 1e-24) outL = 0.0;
         if (!std::isfinite(outR) || std::abs(outR) < 1e-24) outR = 0.0;

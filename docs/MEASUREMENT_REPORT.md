@@ -1,6 +1,18 @@
 # VTT COMP — Relatório de Medições e Validação
 
-Todas as medições abaixo foram executadas automaticamente pelos binários `vtt_dsp_tests.exe` e `vtt_plugin_tests.exe` (build Release x64 MSVC 19.44, Windows x64), com arquivos CSV salvos em `measurements/`.
+## Revisão de regressão do motor
+
+A suíte C++20 foi executada em Linux com GCC 14 e otimização O3. Os três novos testes falharam no motor original 7dba253 e passaram na revisão, totalizando 22/22 testes de DSP e bancada. A tabela compara as mesmas entradas a 48 kHz.
+
+| Ensaio | Original | Revisão |
+|---|---:|---:|
+| Maior redução após 10 s de silêncio em outro modo e 10 ms de sinal fraco ao retornar | 11,56 dB | 0,00 dB |
+| Pico ao reativar Color em silêncio | −26,92 dBFS | zero digital |
+| Impulso no Audition interno | amostra 0 | amostra 22 |
+
+O teste de Audition inclui chave externa mono, saída estéreo e blocos de oito amostras. Ao voltar para um modo já inaudível, o motor começa com estado limpo. Se a troca interromper uma transição, os motores ainda audíveis mantêm o estado. O Color descarta o histórico dos filtros ao terminar a transição de desligamento.
+
+O CSV de ataque FET foi regenerado no Linux. Para o seno, a bancada calcula o pico da redução em 50 ms e mede os primeiros cruzamentos de 10%, 63,212% e 90% em uma segunda passagem após reset. Os demais CSVs históricos são da primeira execução Windows x64 com MSVC 19.44.
 
 ## 1. Motor Clean v1 (`vtt::clean_v1`)
 
@@ -32,7 +44,7 @@ Todas as medições abaixo foram executadas automaticamente pelos binários `vtt
 | 44,1 kHz | 22,68 µs | Degrau const. | 20 | 22,68 | 22,68 | 9,00 |
 | 44,1 kHz | 22,68 µs | Degrau const. | 100 | 45,35 | 68,03 | 9,00 |
 | 44,1 kHz | 22,68 µs | Degrau const. | 800 | 226,76 | 430,84 | 9,00 |
-| 44,1 kHz | 22,68 µs | Seno 1 kHz | 20 | 136,05 | — | 8,99 |
+| 44,1 kHz | 22,68 µs | Seno 1 kHz | 20 | 136,05 | 113,38 | 8,99 |
 | 48,0 kHz | 20,83 µs | Degrau const. | 20 | 20,83 | 20,83 | 9,00 |
 | 48,0 kHz | 20,83 µs | Degrau const. | 800 | 229,17 | 437,50 | 9,00 |
 | 96,0 kHz | 10,42 µs | Degrau const. | 20 | 20,83 | 10,42 | 9,00 |
@@ -86,10 +98,9 @@ Todas as medições abaixo foram executadas automaticamente pelos binários `vtt
 
 ## 5. Interface, CPU e Itens para Audição em DAW
 
-- **Testes automatizados de Plugin & UI (`vtt_plugin_tests.exe`)**: **7/7 APROVADOS** (ida e volta dB↔pixel `0,000000`, gestos extremos sem divisão por zero, consistência exata gráfico×DSP `0,000000`, múltiplas instâncias independentes, persistência versionada).
-- **Benchmark de CPU (10 s estéreo @ 48 kHz, blocos de 256)**:
-  - Janela fechada: **`1,20%`** do tempo real.
-  - Janela aberta (com drenagem de telemetria): **`0,81%`** do tempo real.
+- A execução anterior de sete testes JUCE foi feita antes da revisão. A suíte de interface atual aguarda nova execução no Windows.
+- O CSV histórico de CPU da revisão inicial reutilizava a saída como entrada e não incluía a renderização. Desconsidere seus tempos. Para substituí-lo, execute novamente vtt_plugin_tests com --output-dir measurements.
+- O benchmark revisado usa os mesmos 480.000 pares de amostras em ambas as passagens, aquecimento equivalente e blocos de 256. Ele compara cada amostra de saída e mede separadamente o tempo de processBlock e o de 300 renderizações completas fora da tela em 1080×620. A porcentagem indica tempo de DSP dividido por dez segundos de áudio. Não mede a ocupação global da CPU em uma DAW.
 - **`pluginval`**: não encontrado instalado no ambiente Windows atual (não executado; nunca reportado como aprovado).
 - **Pendente de audição subjetiva em DAW**:
   - Comparação musical em volume igualado (A/B) de **voz, baixo e bateria** reais nos modos Clean, FET (com/sem Punch), Opto (Compress/Limit) e Color (Sym/Asym).

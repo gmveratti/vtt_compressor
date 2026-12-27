@@ -214,13 +214,16 @@ private:
 
     // Delay alignment for dry parallel, bypass, and color dry blend
     StereoFixedDelay rawDelay_;
+    StereoFixedDelay auditionDelay_;
+    bool colorRunning_ = false;
     StereoFixedDelay dryDelay_;
     StereoFixedDelay wetColorBypassDelay_;
 
     // Click-free mode crossfade state
     CompressorMode activeMode_   = CompressorMode::Clean;
-    CompressorMode previousMode_ = CompressorMode::Clean;
-    double modeXfade_            = 0.0; // 1 -> previousMode, 0 -> activeMode
+    static constexpr size_t modeCount = 3;
+    std::array<double, modeCount> weights_{}, fadeStart_{};
+    double modeXfade_ = 0.0;
     double modeXfadeStep_        = 0.005;
 
     // Parameter smoothers
@@ -229,6 +232,7 @@ private:
     OnePoleSmoother smMakeupGain_;
     OnePoleSmoother smMix_;
     OnePoleSmoother smBypass_;
+    OnePoleSmoother smListen_;
     OnePoleSmoother smColorMix_;
     OnePoleSmoother smThreshold_;
     OnePoleSmoother smRatio_;

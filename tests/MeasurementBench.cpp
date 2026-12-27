@@ -124,7 +124,7 @@ int runMeasurementBench(const std::filesystem::path& outputDir)
                 // 1 kHz sinusoidal burst
                 vtt::dsp::FetCompressor fSine;
                 fSine.prepare(sr);
-                double sT63 = -1.0, sPeakGr = 0.0;
+                double sT10 = -1.0, sT63 = -1.0, sT90 = -1.0, sPeakGr = 0.0;
                 for (int n = 0; n < static_cast<int>(sr * 0.05); ++n)
                 {
                     const double s  = amp * std::sin(2.0 * kPi * 1000.0 * n / sr);
@@ -137,9 +137,17 @@ int runMeasurementBench(const std::filesystem::path& outputDir)
                     const double s  = amp * std::sin(2.0 * kPi * 1000.0 * n / sr);
                     const double gr = fSine.stepGainReductionDb(s, s, false, ps);
                     const double tUs = 1e6 * static_cast<double>(n + 1) / sr;
+                    if (sT10 < 0.0 && gr >= 0.10 * sPeakGr) sT10 = tUs;
+                    if (sT90 < 0.0 && gr >= 0.90 * sPeakGr) sT90 = tUs;
                     if (sT63 < 0.0 && gr >= 0.63212 * sPeakGr) sT63 = tUs;
                 }
-                atkCsv << sr << "," << (1e6 / sr) << ",sine_1khz,4," << nomAtk << "," << sT63 << ",0.00," << sPeakGr << "\n";
+                if (!(sPeakGr > 0 && sT10 >= 0 && sT63 >= sT10 && sT90 >= sT63))
+                {
+                    ++failures;
+                    std::cerr << "Invalid FET sine crossings at " << sr << " Hz\n";
+                    continue;
+                }
+                atkCsv << sr << "," << (1e6 / sr) << ",sine_1khz,4," << nomAtk << "," << sT63 << "," << (sT90 - sT10) << "," << sPeakGr << "\n";
             }
         }
 

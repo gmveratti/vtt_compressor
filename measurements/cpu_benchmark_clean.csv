@@ -1,0 +1,3 @@
+scenario,audio_seconds,wall_ms,cpu_realtime_pct
+clean_ui_closed,10.0,120.041,1.200
+clean_ui_open,10.0,80.767,0.808
